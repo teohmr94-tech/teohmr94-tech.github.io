@@ -1,0 +1,289 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>JS 2D Sandbox</title>
+  <style>
+    html, body { margin:0; height:100%; background:#0e0e10; color:#ddd; font-family: system-ui, sans-serif; }
+    #ui { position: fixed; left: 10px; top: 10px; background: rgba(20,20,24,0.7); padding: 8px 10px; border: 1px solid #333; border-radius: 6px; }
+    .slot { display:inline-block; padding: 4px 8px; margin-right:6px; border: 1px solid #444; border-radius: 4px; }
+    .active { border-color: #4fc3f7; background: rgba(79,195,247,0.2); }
+    canvas { display:block; width:100vw; height:100vh; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <span class="slot" data-id="1">1 Dirt</span>
+    <span class="slot" data-id="2">2 Stone</span>
+    <span class="slot" data-id="3">3 Wood</span>
+    <span style="margin-left:10px">WASD move, LMB mine, RMB place</span>
+  </div>
+  <canvas id="game"></canvas>
+
+  <script>
+  // --- Config ---
+  const TILE = 24;
+  const WORLD_W = 400;   // tiles
+  const WORLD_H = 200;
+  const SKY_H = 60;      // tiles of sky before ground starts
+  const GRAVITY = 0.6;
+  const MOVE_SPEED = 4.2;
+  const JUMP_VELOCITY = -10;
+
+  // Tiles: 0 air, 1 dirt, 2 stone, 3 wood
+  const Tiles = {
+    0: { name:'Air',  color: null,  solid:false },
+    1: { name:'Dirt', color:'#5a3e2b', solid:true },
+    2: { name:'Stone',color:'#777777', solid:true },
+    3: { name:'Wood', color:'#8d6138', solid:true },
+    4: { name:'Grass',color:'#3b8f3a', solid:true },
+  };
+
+  // --- Canvas and camera ---
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  function resize(){ canvas.width = innerWidth; canvas.height = innerHeight; }
+  addEventListener('resize', resize); resize();
+
+  const camera = { x: 0, y: 0 };
+
+  // --- Input ---
+  const keys = {};
+  addEventListener('keydown', e => {
+    keys[e.key.toLowerCase()] = true;
+    const n = parseInt(e.key, 10);
+    if (!isNaN(n) && n>=1 && n<=3) selectBlock(n);
+  });
+  addEventListener('keyup', e => keys[e.key.toLowerCase()] = false);
+
+  // Prevent context menu for right-click placing
+  addEventListener('contextmenu', e => e.preventDefault());
+
+  // --- World array ---
+  const world = new Array(WORLD_W * WORLD_H).fill(0);
+  function idx(x,y){ return y * WORLD_W + x; }
+  function inBounds(x,y){ return x>=0 && y>=0 && x<WORLD_W && y<WORLD_H; }
+
+  // --- Terrain generation (simple noise) ---
+  function randSeeded(seed){
+    let s = seed>>>0;
+    return () => {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return (s & 0xFFFFFF) / 0x1000000;
+    };
+  }
+  function genWorld(){
+    const rnd = randSeeded(1234567);
+    let height = SKY_H + 10;
+    for (let x=0; x<WORLD_W; x++){
+      // Random-walk the surface with gentle variation
+      const r = rnd();
+      if (r < 0.40) height += 0;
+      else if (r < 0.60) height += (r<0.5 ? -1 : 1);
+      else height += (r<0.8 ? -2 : 2);
+      height = Math.max(SKY_H+6, Math.min(WORLD_H-20, height));
+
+      for (let y=0; y<WORLD_H; y++){
+        if (y < height-1) {
+          // Underground: stone below, dirt above
+          world[idx(x,y)] = (y < height-12) ? 2 : 1;
+        } else if (y === height-1) {
+          world[idx(x,y)] = 4; // surface grass
+        } else {
+          world[idx(x,y)] = 0; // air
+        }
+      }
+    }
+    // Sprinkle trees
+    for (let x=5; x<WORLD_W-5; x++){
+      if (rnd() < 0.04) {
+        // find ground
+        let y = 0;
+        while (y<WORLD_H && world[idx(x,y)]===0) y++;
+        const groundY = y-1;
+        if (groundY>0){
+          // 3-block tall wood trunk
+          for (let t=1; t<=3; t++){
+            const ty = groundY - t;
+            if (inBounds(x,ty)) world[idx(x,ty)] = 3;
+          }
+        }
+      }
+    }
+  }
+  genWorld();
+
+  // --- Player ---
+  const player = {
+    x: WORLD_W*TILE/2,
+    y: (SKY_H-5)*TILE,
+    w: 16, h: 28,
+    vx: 0, vy: 0,
+    onGround: false,
+  };
+
+  // --- Collision helpers ---
+  function getTileAtWorld(wx, wy){
+    const x = Math.floor(wx / TILE);
+    const y = Math.floor(wy / TILE);
+    if (!inBounds(x,y)) return 2; // treat out-of-bounds as solid stone
+    return world[idx(x,y)];
+  }
+  function aabbVsTiles(px, py, w, h){
+    // Check four corners
+    const corners = [
+      [px, py], [px+w, py],
+      [px, py+h], [px+w, py+h]
+    ];
+    for (const [cx,cy] of corners){
+      const t = getTileAtWorld(cx, cy);
+      if (Tiles[t].solid) return true;
+    }
+    return false;
+  }
+
+  // --- Mining / placing ---
+  let activeBlock = 1;
+  function selectBlock(n){
+    activeBlock = n;
+    document.querySelectorAll('.slot').forEach(el=>{
+      el.classList.toggle('active', parseInt(el.dataset.id,10)===n);
+    });
+  }
+  selectBlock(1);
+
+  canvas.addEventListener('mousedown', e => {
+    const mx = e.clientX + camera.x;
+    const my = e.clientY + camera.y;
+    const tx = Math.floor(mx / TILE);
+    const ty = Math.floor(my / TILE);
+    if (!inBounds(tx,ty)) return;
+
+    if (e.button === 0) {
+      // mine: remove if solid
+      world[idx(tx,ty)] = 0;
+    } else if (e.button === 2) {
+      // place: only if currently air and not overlapping player
+      const tileRect = { x: tx*TILE, y: ty*TILE, w: TILE, h: TILE };
+      const playerRect = { x: player.x - player.w/2, y: player.y - player.h, w: player.w, h: player.h };
+      const overlaps = !(playerRect.x>tileRect.x+tileRect.w || playerRect.x+playerRect.w<tileRect.x ||
+                         playerRect.y>tileRect.y+tileRect.h || playerRect.y+playerRect.h<tileRect.y);
+      if (world[idx(tx,ty)]===0 && !overlaps) world[idx(tx,ty)] = activeBlock;
+    }
+  });
+
+  // --- Update loop ---
+  let last = performance.now();
+  function update(dt){
+    // Input
+    const left  = keys['a'] || keys['arrowleft'];
+    const right = keys['d'] || keys['arrowright'];
+    const up    = keys['w'] || keys['arrowup'];
+    const space = keys[' '] || keys['space'];
+
+    player.vx = 0;
+    if (left)  player.vx = -MOVE_SPEED;
+    if (right) player.vx =  MOVE_SPEED;
+
+    // Horizontal move with collision
+    let nextX = player.x + player.vx;
+    const pxLeft  = nextX - player.w/2;
+    const pxRight = nextX + player.w/2;
+    if (!aabbVsTiles(pxLeft, player.y - player.h, player.w, player.h)) {
+      player.x = nextX;
+    } else {
+      // slide pixel by pixel to avoid clipping
+      const step = Math.sign(player.vx);
+      while (step && !aabbVsTiles(player.x + step - player.w/2, player.y - player.h, player.w, player.h)) {
+        player.x += step;
+      }
+    }
+
+    // Gravity
+    player.vy += GRAVITY;
+
+    // Jump
+    if ((up || space) && player.onGround) {
+      player.vy = JUMP_VELOCITY;
+      player.onGround = false;
+    }
+
+    // Vertical move with collision
+    let nextY = player.y + player.vy;
+    const pyTop = nextY - player.h;
+    const pyBottom = nextY;
+    if (!aabbVsTiles(player.x - player.w/2, pyTop, player.w, player.h)) {
+      player.y = nextY;
+      player.onGround = false;
+    } else {
+      // resolve collision vertically
+      const step = Math.sign(player.vy);
+      while (step && !aabbVsTiles(player.x - player.w/2, player.y + step - player.h, player.w, player.h)) {
+        player.y += step;
+      }
+      player.vy = 0;
+      if (step > 0) player.onGround = true;
+    }
+
+    // Camera follow
+    camera.x = Math.floor(player.x - canvas.width/2);
+    camera.y = Math.floor(player.y - canvas.height/2);
+    camera.x = Math.max(0, Math.min(camera.x, WORLD_W*TILE - canvas.width));
+    camera.y = Math.max(0, Math.min(camera.y, WORLD_H*TILE - canvas.height));
+  }
+
+  // --- Render ---
+  function draw(){
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+
+    // Visible tile bounds
+    const startX = Math.floor(camera.x / TILE);
+    const startY = Math.floor(camera.y / TILE);
+    const endX = Math.ceil((camera.x + canvas.width) / TILE);
+    const endY = Math.ceil((camera.y + canvas.height) / TILE);
+
+    for (let y=startY; y<endY; y++){
+      if (y<0 || y>=WORLD_H) continue;
+      for (let x=startX; x<endX; x++){
+        if (x<0 || x>=WORLD_W) continue;
+        const t = world[idx(x,y)];
+        const def = Tiles[t];
+        if (!def.color) continue;
+        ctx.fillStyle = def.color;
+        ctx.fillRect(x*TILE - camera.x, y*TILE - camera.y, TILE, TILE);
+
+        // subtle shading
+        ctx.fillStyle = 'rgba(0,0,0,0.08)';
+        ctx.fillRect(x*TILE - camera.x, y*TILE - camera.y, TILE, TILE);
+      }
+    }
+
+    // Player
+    const px = player.x - camera.x;
+    const py = player.y - player.h - camera.y;
+    ctx.fillStyle = '#4fc3f7';
+    ctx.fillRect(px - player.w/2, py, player.w, player.h);
+    ctx.strokeStyle = '#222';
+    ctx.strokeRect(px - player.w/2, py, player.w, player.h);
+
+    // Crosshair
+    ctx.strokeStyle = '#ddd';
+    ctx.beginPath();
+    const cx = canvas.width/2, cy = canvas.height/2;
+    ctx.moveTo(cx-6, cy); ctx.lineTo(cx+6, cy);
+    ctx.moveTo(cx, cy-6); ctx.lineTo(cx, cy+6);
+    ctx.stroke();
+  }
+
+  // --- Main loop ---
+  function loop(now){
+    const dt = Math.min((now - last)/16.67, 2);
+    last = now;
+    update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
